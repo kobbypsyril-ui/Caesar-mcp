@@ -97,5 +97,94 @@ def views_needed(campaign: str, target_usd: float, platform: str = "youtube") ->
     return {"campaign": campaign.lower(), "platform": platform.lower(),
             "target_usd": target_usd, "views_needed": views, "rate_per_1k": rate}
 
+# --- All-in trading stack: paper/practice/public only, no live-money endpoints ---
+def _get_json(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read())
+
+@mcp.tool()
+def crypto_price(symbol: str = "XBTUSD") -> dict:
+    """Live public crypto price from Kraken. No account needed. Example symbols: XBTUSD (Bitcoin), ETHUSD, SOLUSD."""
+    try:
+        d = _get_json(f"https://api.kraken.com/0/public/Ticker?pair={symbol.upper()}")
+        if d.get("error"):
+            return {"error": f"Kraken rejected {symbol}: {d['error']}"}
+        t = next(iter(d["result"].values()))
+        price, open_price = float(t["c"][0]), float(t["o"])
+        return {"symbol": symbol.upper(), "price": price,
+                "change_today_pct": round((price - open_price) / open_price * 100, 2),
+                "high_today": float(t["h"][0]), "low_today": float(t["l"][0])}
+    except Exception as e:
+        return {"error": f"Could not fetch {symbol}: {e}"}
+
+def _oanda(path):
+    token = os.environ.get("OANDA_TOKEN", "")
+    account = os.environ.get("OANDA_ACCOUNT_ID", "")
+    if not token or not account:
+        return {"error": "Set OANDA_TOKEN and OANDA_ACCOUNT_ID (practice account) in Render environment variables."}
+    # Practice host is hardcoded: this server cannot reach a live OANDA account.
+    return _get_json("https://api-fxpractice.oanda.com" + path.replace("{account}", account),
+                     {"Authorization": f"Bearer {token}"})
+
+@mcp.tool()
+def oanda_practice_account() -> dict:
+    """OANDA practice (demo) account summary for forex/gold. Read-only, demo money only."""
+    return _oanda("/v3/accounts/{account}/summary")
+
+@mcp.tool()
+def oanda_practice_positions() -> dict:
+    """Open positions on the OANDA practice account. Read-only, demo money only."""
+    return _oanda("/v3/accounts/{account}/openPositions")
+
+@mcp.tool()
+def oanda_practice_price(instrument: str = "EUR_USD") -> dict:
+    """Live practice price for a forex/gold instrument. Examples: EUR_USD, XAU_USD, GBP_USD."""
+    return _oanda(f"/v3/accounts/{{account}}/pricing?instruments={instrument.upper()}")
+
+@mcp.tool()
+def alpaca_paper_order(symbol: str, qty: float, side: str, entry_price: float, stop_price: float, confirm: bool = False) -> dict:
+    """Place a PAPER-money bracket order on Alpaca with a mandatory stop loss.
+    Refuses unless confirm=true and the risk (qty x distance to stop) is at most 1% of paper equity.
+    Paper endpoint is hardcoded: this tool cannot trade live money."""
+    if side.lower() not in ("buy", "sell"):
+        return {"error": "side must be buy or sell."}
+    if qty <= 0 or entry_price <= 0 or stop_price <= 0 or entry_price == stop_price:
+        return {"error": "qty, entry_price and a stop_price different from entry are required."}
+    account = _alpaca("/v2/account")
+    if "error" in account:
+        return account
+    equity = float(account.get("equity", 0))
+    risk = qty * abs(entry_price - stop_price)
+    if risk > equity * 0.01:
+        return {"error": f"Refused: risk ${round(risk, 2)} exceeds 1% of paper equity (${round(equity * 0.01, 2)}). Reduce qty or tighten the stop."}
+    if not confirm:
+        return {"preview": True, "symbol": symbol.upper(), "qty": qty, "side": side.lower(),
+                "entry_price": entry_price, "stop_price": stop_price,
+                "risk_usd": round(risk, 2), "paper_equity": equity,
+                "note": "Preview only. Call again with confirm=true to place this paper order."}
+    key = os.environ.get("ALPACA_KEY_ID", "")
+    secret = os.environ.get("ALPACA_SECRET_KEY", "")
+    body = json.dumps({"symbol": symbol.upper(), "qty": str(qty), "side": side.lower(),
+                       "type": "market", "time_in_force": "day", "order_class": "bracket",
+                       "stop_loss": {"stop_price": str(stop_price)}}).encode()
+    req = urllib.request.Request("https://paper-api.alpaca.markets/v2/orders", data=body,
+        headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return {"placed": True, "paper": True, "order": json.loads(r.read())}
+    except Exception as e:
+        return {"error": f"Paper order failed: {e}"}
+
+@mcp.tool()
+def trading_stack_status() -> dict:
+    """Which trading lanes are configured: Alpaca paper, OANDA practice, public crypto prices."""
+    return {
+        "alpaca_paper": bool(os.environ.get("ALPACA_KEY_ID") and os.environ.get("ALPACA_SECRET_KEY")),
+        "oanda_practice": bool(os.environ.get("OANDA_TOKEN") and os.environ.get("OANDA_ACCOUNT_ID")),
+        "crypto_public_prices": True,
+        "live_money": "disabled by design - paper/practice endpoints are hardcoded",
+    }
+
 if __name__ == "__main__":
     mcp.run(transport="streamable-http")
