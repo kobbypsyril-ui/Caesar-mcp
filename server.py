@@ -176,13 +176,78 @@ def alpaca_paper_order(symbol: str, qty: float, side: str, entry_price: float, s
     except Exception as e:
         return {"error": f"Paper order failed: {e}"}
 
+def _elevenlabs(path, body=None):
+    key = os.environ.get("ELEVENLABS_API_KEY", "")
+    if not key:
+        return {"error": "ELEVENLABS_API_KEY is not set in the server environment variables."}
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request("https://api.elevenlabs.io" + path, data=data,
+        headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read())
+    except Exception as e:
+        return {"error": f"ElevenLabs request failed: {e}"}
+
+@mcp.tool()
+def elevenlabs_status() -> dict:
+    """ElevenLabs account status: plan tier and character credits used/remaining."""
+    sub = _elevenlabs("/v1/user/subscription")
+    if "error" in sub:
+        return sub
+    used = sub.get("character_count", 0)
+    limit = sub.get("character_limit", 0)
+    return {"tier": sub.get("tier"), "characters_used": used,
+            "character_limit": limit, "characters_remaining": limit - used}
+
+@mcp.tool()
+def elevenlabs_voices() -> dict:
+    """List ElevenLabs voices available to the account (name, voice_id, category)."""
+    data = _elevenlabs("/v1/voices")
+    if "error" in data:
+        return data
+    return {"voices": [{"name": v.get("name"), "voice_id": v.get("voice_id"),
+                        "category": v.get("category")} for v in data.get("voices", [])]}
+
+@mcp.tool()
+def elevenlabs_speak(text: str, voice_id: str = "21m00Tcm4TlvDq8ikWAM",
+                     model_id: str = "eleven_multilingual_v2", confirm: bool = False) -> dict:
+    """Generate speech audio with ElevenLabs. Spends character credits, so it
+    refuses unless confirm=true; without confirm it returns a preview with the
+    character cost. Returns the MP3 as base64. Max 1000 characters per call."""
+    if not text.strip():
+        return {"error": "text is required."}
+    if len(text) > 1000:
+        return {"error": f"Text is {len(text)} characters; max 1000 per call. Split it into chunks."}
+    if not confirm:
+        return {"preview": True, "characters": len(text), "voice_id": voice_id,
+                "model_id": model_id,
+                "note": "Preview only, no credits spent. Call again with confirm=true to generate."}
+    key = os.environ.get("ELEVENLABS_API_KEY", "")
+    if not key:
+        return {"error": "ELEVENLABS_API_KEY is not set in the server environment variables."}
+    import base64
+    body = json.dumps({"text": text, "model_id": model_id}).encode()
+    req = urllib.request.Request(
+        f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}", data=body,
+        headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/mpeg"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            audio = r.read()
+    except Exception as e:
+        return {"error": f"ElevenLabs speech generation failed: {e}"}
+    return {"generated": True, "format": "mp3", "bytes": len(audio),
+            "characters": len(text), "voice_id": voice_id,
+            "audio_base64": base64.b64encode(audio).decode()}
+
 @mcp.tool()
 def trading_stack_status() -> dict:
-    """Which trading lanes are configured: Alpaca paper, OANDA practice, public crypto prices."""
+    """Which lanes are configured: Alpaca paper, OANDA practice, public crypto prices, ElevenLabs voice."""
     return {
         "alpaca_paper": bool(os.environ.get("ALPACA_KEY_ID") and os.environ.get("ALPACA_SECRET_KEY")),
         "oanda_practice": bool(os.environ.get("OANDA_TOKEN") and os.environ.get("OANDA_ACCOUNT_ID")),
         "crypto_public_prices": True,
+        "elevenlabs_voice": bool(os.environ.get("ELEVENLABS_API_KEY")),
         "live_money": "disabled by design - paper/practice endpoints are hardcoded",
     }
 
